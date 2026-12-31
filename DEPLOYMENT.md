@@ -67,14 +67,14 @@ The current `docker-compose.yml` supplies these values directly to containers:
 
 | Variable | Purpose | Required? | Current Compose value |
 | --- | --- | --- | --- |
-| `DATABASE_URL` | Backend and reasoning connection to PostgreSQL | Required | `postgresql+psycopg2://postgres:gprport@postgres:5432/infrapilot` |
+| `DATABASE_URL` | Backend and reasoning connection to PostgreSQL | Required | `postgresql+psycopg2://USERNAME:PASSWORD@postgres:5432/infrapilot` |
 | `REDIS_HOST` | Redis hostname inside Compose | Required | `redis` |
-| `JWT_SECRET_KEY` | Signs authentication tokens | Required; replace for anything beyond local testing | `change-me-in-production` |
+| `JWT_SECRET_KEY` | Signs authentication tokens | Required; replace for anything beyond local testing | `replace_with_a_long_random_secret` |
 | `DIAGNOSTICS_ENGINE_DIR` | Mounted diagnostics source path | Required by backend | `/diagnostics-engine` |
 | `DIAGNOSTICS_ENGINE_PYTHON` | Python executable used by the backend subprocess | Required by backend | `python3` |
 | `CORS_ORIGINS` | Allowed dashboard origins | Required for the dashboard | `http://localhost:5173,http://localhost:3000` |
 
-PostgreSQL is initialized by Compose with `POSTGRES_USER=postgres`, `POSTGRES_PASSWORD=gprport`, and `POSTGRES_DB=infrapilot`. These are development values defined in Compose, not production secrets.
+PostgreSQL is initialized by Compose with `POSTGRES_USER=${POSTGRES_USER:-postgres}`, `POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-change-me-local-dev}`, and `POSTGRES_DB=${POSTGRES_DB:-infrapilot}`. These are local development defaults; set them in a local `.env` file and do not commit real values.
 
 The root `.env.example` is a template for local, non-Compose runs. Compose does not automatically inject every value from that file because the Compose file uses explicit `environment` entries. Do not commit real credentials.
 

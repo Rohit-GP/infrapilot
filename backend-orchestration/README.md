@@ -153,8 +153,8 @@ pip install -r requirements.txt
 
 # Postgres must be running and reachable at DATABASE_URL (see .env.example
 # at the repo root). Tables are created automatically on startup.
-export DATABASE_URL=postgresql+psycopg2://infrapilot:infrapilot@localhost:5432/infrapilot
-export JWT_SECRET_KEY=dev-secret
+export DATABASE_URL=postgresql+psycopg2://USERNAME:PASSWORD@localhost:5432/infrapilot
+export JWT_SECRET_KEY=your_local_secret_here
 export DIAGNOSTICS_ENGINE_DIR=../diagnostics-engine
 export DIAGNOSTICS_ENGINE_PYTHON=python3   # or the diagnostics-engine venv's python
 
