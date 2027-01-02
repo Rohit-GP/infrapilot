@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -22,10 +23,43 @@ from src.websocket import job_status
 
 logging.basicConfig(level=logging.INFO)
 
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Startup logic
+
+    # Prototype-grade schema bootstrap - see docs/backend.md for why this
+    # is create_all() rather than Alembic migrations at this stage.
+    Base.metadata.create_all(bind=engine)
+
+    # Preserve existing prototype databases when introducing token revocation.
+    inspector = inspect(engine)
+
+    if (
+        "users" in inspector.get_table_names()
+        and "session_version"
+        not in {column["name"] for column in inspector.get_columns("users")}
+    ):
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "ALTER TABLE users "
+                    "ADD COLUMN session_version INTEGER NOT NULL DEFAULT 0"
+                )
+            )
+
+    job_status.set_main_loop(asyncio.get_running_loop())
+
+    yield
+
+    # Shutdown logic (currently nothing to clean up)
+
+
 app = FastAPI(
     title="InfraPilot Backend Orchestration",
     description="Owns the diagnostic job lifecycle, REST API, JWT auth, and the human-in-the-loop approval gate.",
     version="0.1.0",
+    lifespan=lifespan,
 )
 
 app.add_middleware(
@@ -42,20 +76,6 @@ app.include_router(diagnosis_jobs.router)
 app.include_router(approvals.router)
 app.include_router(users.router)
 app.include_router(job_status.router)
-
-
-@app.on_event("startup")
-def on_startup() -> None:
-    # Prototype-grade schema bootstrap - see docs/backend.md for why this
-    # is create_all() rather than Alembic migrations at this stage.
-    Base.metadata.create_all(bind=engine)
-    # This project currently uses create_all() rather than a migration tool.
-    # Preserve existing prototype databases when introducing token revocation.
-    inspector = inspect(engine)
-    if "users" in inspector.get_table_names() and "session_version" not in {column["name"] for column in inspector.get_columns("users")}:
-        with engine.begin() as connection:
-            connection.execute(text("ALTER TABLE users ADD COLUMN session_version INTEGER NOT NULL DEFAULT 0"))
-    job_status.set_main_loop(asyncio.get_event_loop())
 
 
 @app.get("/health", tags=["health"])

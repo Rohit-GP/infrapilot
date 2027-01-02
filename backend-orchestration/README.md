@@ -1,209 +1,259 @@
 # Backend Orchestration (FastAPI)
 
-The **Backend Orchestration** service is the coordination layer of **InfraPilot**. It owns the diagnostic job lifecycle, the REST API, real-time job-status updates over WebSocket, JWT-based authentication and authorization, and the human-in-the-loop safety gate for remediation actions.
+The **Backend Orchestration** service is the coordination layer of **InfraPilot**. It owns the diagnosis job lifecycle, the REST API, job status over WebSocket, JWT authentication and authorization, and the record of human approval decisions.
 
-It does **not** run probes and it does **not** reason about evidence — it triggers the Diagnostics Engine, waits for the AI Reasoning Layer to write results back to PostgreSQL, and exposes everything to the frontend through a consistent API.
+It does **not** run probe logic itself or reason about evidence. It starts the Diagnostics Engine, records the evidence, and serves what is in PostgreSQL to the frontend.
 
-**Status:** implemented and tested end-to-end against a live PostgreSQL + Redis + diagnostics-engine + ai-reasoning stack, including every endpoint listed in Swagger (`/docs`). See [`docs/backend.md`](../docs/backend.md) for the full request flow and API reference.
+> **Security warning (prototype):** public registration accepts `role: USER|ADMIN` without any administrator check, so anyone who can reach the API can create an admin account and use the approval gate. Do not expose this service to untrusted networks. The recommended fix is to force `USER` at registration and let only an existing admin change roles.
 
 ## Role in the InfraPilot Architecture
 
 ```text
         React Frontend
-              │
               │ REST + WebSocket
               ▼
-   Backend Orchestration (FastAPI)   ◄── this service
-              │
-              │ triggers (subprocess)
-              ▼
-      Diagnostics Engine
-              │
-              │ publishes evidence
-              ▼
-        Redis Streams
-              │
-              ▼
-   AI Reasoning (LangGraph)
-              │
-              │ writes results back
-              ▼
-          PostgreSQL
-              ▲
-              │ read/write
-              └── Backend Orchestration
+   Backend Orchestration (FastAPI)  ── read/write ──┐
+              │ starts subprocess                   │
+              ▼                                     │
+      Diagnostics Engine                            │
+              │ publishes evidence                  ▼
+        Redis Streams ──► AI Reasoning ──────► PostgreSQL
+                          (LangGraph)   writes diagnosis
 ```
 
-The backend sits at the center of the pipeline: it starts jobs, hands evidence collection off to the Diagnostics Engine, lets the AI Reasoning Layer do the reasoning independently, and then serves whatever ends up in PostgreSQL back to the frontend.
+The backend starts the probes and records the evidence. Redis and LangGraph then process it, and the AI service writes the diagnosis to PostgreSQL. The backend does not wait for the AI service.
 
 ## Responsibilities
 
 The backend **owns**:
 
-* User authentication and authorization (JWT, bcrypt password hashing)
-* Target management (registering hosts/IPs to diagnose)
-* The `DiagnosisJob` lifecycle and its state transitions
-* Triggering the Diagnostics Engine as a subprocess
-* Real-time job-status push over WebSocket
-* The human-in-the-loop approval gate for remediation actions
-* Persisting evidence, hypotheses, and recommendations that the AI Reasoning Layer produces
-* The REST API surface (`/docs`, `/redoc`) consumed by the frontend
+* Authentication and authorization (JWT, bcrypt password hashing)
+* Target management
+* Job creation and the probe stage of the `DiagnosisJob` lifecycle
+* Running the Diagnostics Engine as a subprocess
+* Persisting the evidence collected from that subprocess
+* Job status over WebSocket
+* Recording approval decisions
+* The REST API used by the frontend
 
-The backend does **not** own:
+Persistence is shared. **AI Reasoning** writes the final status, root cause, aggregate confidence, hypotheses, recommendations, and hypothesis–evidence links to the same database.
 
-* Running diagnostic probes (Diagnostics Engine)
-* Reasoning over evidence or calculating confidence (AI Reasoning Layer)
-* The React dashboard UI (Frontend)
+The backend does **not** calculate the diagnosis or implement the dashboard.
 
 ## Job Lifecycle
 
 ```text
 QUEUED ──► RUNNING ──► AWAITING_DIAGNOSIS ──► COMPLETED
-                                          └──► FAILED
+              └──► FAILED
 ```
 
-* `QUEUED` — job created, not yet started.
-* `RUNNING` — the Diagnostics Engine is executing probes.
-* `AWAITING_DIAGNOSIS` — evidence has been collected and published; waiting on the AI Reasoning Layer.
-* `COMPLETED` — a diagnosis was written back successfully.
-* `FAILED` — a system-level execution failure occurred (probe *failures* are normal evidence, not job failures — only pipeline execution errors move a job to `FAILED`).
+| Status | Meaning | Set by |
+| --- | --- | --- |
+| `QUEUED` | Job created, not started | Backend |
+| `RUNNING` | Probes are executing | Backend |
+| `AWAITING_DIAGNOSIS` | Evidence collected, waiting for reasoning | Backend |
+| `COMPLETED` | Diagnosis written | AI Reasoning |
+| `FAILED` | Pipeline execution failed | Backend |
 
-The backend orchestrates these transitions but never decides the diagnosis itself; that decision belongs entirely to the AI Reasoning Layer.
+A probe that reports `FAILED` or `ERROR` is ordinary evidence and does not fail the job. The job becomes `FAILED` when the diagnostics subprocess times out or cannot produce valid evidence.
+
+### Background execution
+
+Probe execution runs through FastAPI `BackgroundTasks` as a synchronous callable in a worker thread. HTTP and WebSocket handling are asynchronous. Database access uses synchronous SQLAlchemy, not `asyncpg`.
 
 ## Modules
 
 ```text
 src/
 ├── core/
-│   ├── config.py        # env-driven settings
-│   ├── database.py       # SQLAlchemy engine/session
-│   └── security.py       # bcrypt password hashing + JWT
-│
-├── models/                # SQLAlchemy ORM models
-├── schemas/                # Pydantic request/response models
-│
+│   ├── config.py            # environment-driven settings
+│   ├── database.py          # SQLAlchemy engine/session
+│   └── security.py          # bcrypt hashing + JWT
+├── models/                  # SQLAlchemy ORM models
+├── schemas/                 # Pydantic request/response models
 ├── services/
 │   ├── auth_service.py
-│   ├── job_service.py      # DiagnosisJob lifecycle
-│   ├── approval_service.py # human-in-the-loop safety gate
-│   └── probe_trigger.py    # invokes diagnostics-engine as a subprocess
-│
+│   ├── job_service.py       # DiagnosisJob lifecycle
+│   ├── approval_service.py  # approval decisions
+│   └── probe_trigger.py     # runs diagnostics-engine as a subprocess
 ├── api/
 │   ├── auth.py
+│   ├── deps.py
 │   ├── targets.py
 │   ├── diagnosis_jobs.py
 │   ├── approvals.py
 │   └── users.py
-│
 ├── websocket/
-│   └── job_status.py       # /ws/jobs/{job_id}
-│
+│   └── job_status.py        # /ws/jobs/{job_id}
 └── main.py
 ```
 
 ## Data Model
 
-7 logical entities from the project's class diagram, persisted across 8 physical tables:
+Seven logical entities from the project's class diagram are stored in eight tables.
 
-| Entity / Table         | Purpose                                                                 |
-|--------------------------|--------------------------------------------------------------------------|
-| `User`                    | Accounts and authentication                                              |
-| `Target`                  | A hostname or IP registered for diagnosis                                |
-| `DiagnosisJob`             | A single diagnostic run: status, root cause, aggregate confidence        |
-| `Evidence`                 | Normalized probe results: type, observed result, status, latency, evidence confidence |
-| `Hypothesis`               | A ranked candidate root cause, with its own confidence and explanation   |
-| `HypothesisEvidence`        | Join table linking hypotheses to the evidence that supports them         |
-| `JobRecommendation`         | Individual recommendation rows for a job (normalization table, not a distinct domain entity — see `docs/backend.md` §5.1) |
-| `ApprovalDecision`           | Records of human approve/reject decisions on remediation actions         |
+| Table | Purpose |
+| --- | --- |
+| `User` | Accounts and authentication |
+| `Target` | Hostname or IP registered for diagnosis |
+| `DiagnosisJob` | One diagnostic run: status, root cause, aggregate confidence |
+| `Evidence` | Probe results: type, result, status, latency, confidence |
+| `Hypothesis` | Ranked candidate root cause with confidence and explanation |
+| `HypothesisEvidence` | Links hypotheses to supporting evidence |
+| `JobRecommendation` | One row per recommendation |
+| `ApprovalDecision` | Approve/reject decisions |
 
-`JobRecommendation` exists purely so a job can have multiple recommendations as separate rows instead of one comma-separated field — that's why it's counted as a table but not as one of the 7 logical entities.
+`JobRecommendation` is a normalization table rather than a separate logical entity (see `docs/backend.md` §5.1).
 
 ## API
 
-Interactive API documentation is available once the service is running:
+| Documentation or check | URL |
+| --- | --- |
+| Swagger UI | `http://localhost:8000/docs` |
+| ReDoc | `http://localhost:8000/redoc` |
+| Health (`{"status":"ok"}`) | `http://localhost:8000/health` |
 
-```text
-http://localhost:8000/docs      # Swagger UI
-http://localhost:8000/redoc     # ReDoc
+### Routes
+
+| Route | Notes |
+| --- | --- |
+| `/api/auth` | Registration, login, logout, current user (`/api/auth/me`) |
+| `/api/users` | Update own profile; admins list users and change roles |
+| `GET /api/targets` | List targets |
+| `POST /api/targets` | Create a target |
+| `GET /api/targets/{target_id}` | View a target |
+| `POST /api/diagnosis-jobs` | Start a diagnosis |
+| `GET /api/diagnosis-jobs` | Admin only |
+| `GET /api/diagnosis-jobs/user/{user_id}` | Owner or admin |
+| `/api/diagnosis-jobs/{job_id}` | Job status and results |
+| `/api/diagnosis-jobs/{job_id}/evidence` | Evidence |
+| `/api/diagnosis-jobs/{job_id}/hypotheses` | Hypotheses |
+| `/api/diagnosis-jobs/{job_id}/approval` | Approval decision |
+
+The backend stores no event timeline. The frontend synthesizes one from job status.
+
+### Starting a diagnosis
+
+```json
+{
+  "target_id": 1,
+  "probes": null,
+  "ports": null,
+  "http_url": null
+}
 ```
 
-Routers:
+When `http_url` is omitted, the probe trigger supplies `https://<target_identifier>`.
 
-* **`auth`** — registration, login, logout, token issuance, current-user profile
-* **`targets`** — create/list/manage diagnostic targets
-* **`diagnosis_jobs`** — start jobs, fetch job status, fetch full diagnosis results (evidence, hypotheses, recommendations, timeline), list a specific user's jobs
-* **`approvals`** — the human-in-the-loop gate for remediation actions
-* **`users`** — update your own profile, and (admin-only) list all users and change a user's role
+### Using Swagger's Authorize button
 
-> Swagger's built-in **Authorize** button won't authenticate directly, because `/api/auth/login` takes a JSON body (to match the frontend's contract) rather than the OAuth2 form-encoded body that FastAPI's `OAuth2PasswordBearer` expects. Use **Try it out** on `/api/auth/login`, copy the returned token, and paste it into **Authorize** manually.
+`/api/auth/login` takes a JSON body, not the OAuth2 form that `OAuth2PasswordBearer` expects, so **Authorize** cannot log in directly. Call login with **Try it out**, then paste the returned token into **Authorize**.
 
-## Real-Time Updates
+## WebSocket
 
-`/ws/jobs/{job_id}` pushes job-status changes to connected clients as a job moves through `QUEUED → RUNNING → AWAITING_DIAGNOSIS → COMPLETED/FAILED`, so the frontend dashboard updates live without polling.
+```text
+ws://localhost:8000/ws/jobs/{job_id}?token=<JWT>
+```
 
-## Human-in-the-Loop Approval Gate
+The connection requires a valid JWT and an existing job, and the user must be its owner or an `ADMIN`.
 
-Remediation actions are never executed automatically. `approval_service` records each proposed action as an `ApprovalDecision` and requires an explicit operator approve/reject decision through the `approvals` router before anything downstream can act on a recommendation. This keeps InfraPilot in an advisory role by default.
+* The current status is sent as soon as a client connects.
+* One broadcast is made when the probe task finishes, with `AWAITING_DIAGNOSIS` or `FAILED`.
+* `COMPLETED` is written by AI Reasoning and is not broadcast. The frontend detects it by polling every four seconds.
+
+An already-open WebSocket is not closed immediately when the user logs out. The token in the URL can also appear in access logs.
+
+## Approval Gate
+
+An administrator records `APPROVED` or `REJECTED`, the remediation text, their user ID, and a timestamp. This makes no infrastructure change and does not change the job status. No automatic remediation follows.
+
+## Tests
+
+```bash
+cd backend-orchestration
+pytest tests -v
+```
 
 ## Quickstart (local, without Docker)
+
+PostgreSQL and Redis must be running, and the AI reasoning service must be run separately for jobs to complete. Tables are created on startup.
+
+Linux/macOS:
 
 ```bash
 cd backend-orchestration
 pip install -r requirements.txt
+pip install -r diagnostics-engine-requirements.txt
 
-# Postgres must be running and reachable at DATABASE_URL (see .env.example
-# at the repo root). Tables are created automatically on startup.
 export DATABASE_URL=postgresql+psycopg2://USERNAME:PASSWORD@localhost:5432/infrapilot
 export JWT_SECRET_KEY=your_local_secret_here
 export DIAGNOSTICS_ENGINE_DIR=../diagnostics-engine
-export DIAGNOSTICS_ENGINE_PYTHON=python3   # or the diagnostics-engine venv's python
+export DIAGNOSTICS_ENGINE_PYTHON=python3
 
 uvicorn src.main:app --reload
 ```
 
-Then open `http://localhost:8000/docs` for interactive Swagger docs.
+Windows PowerShell:
+
+```powershell
+cd backend-orchestration
+pip install -r requirements.txt
+pip install -r diagnostics-engine-requirements.txt
+
+$env:DATABASE_URL = "postgresql+psycopg2://USERNAME:PASSWORD@localhost:5432/infrapilot"
+$env:JWT_SECRET_KEY = "your_local_secret_here"
+$env:DIAGNOSTICS_ENGINE_DIR = "../diagnostics-engine"
+$env:DIAGNOSTICS_ENGINE_PYTHON = "python"
+
+uvicorn src.main:app --reload
+```
 
 ## Quickstart (Docker Compose)
 
-From the repo root:
+From the repository root:
 
 ```bash
 docker compose up --build
 ```
 
-This starts Redis, Postgres, the backend, and the AI reasoning service together (the backend bundles the diagnostics engine dependencies into its image so the subprocess invocation still works inside the container — see `Dockerfile`). Local development may still run the AI reasoning consumer separately when needed, but the Compose stack already includes the service.
+* Redis, PostgreSQL, the backend, and AI reasoning start. The frontend is not included.
+* The diagnostics source is mounted at `/diagnostics-engine`, and its dependencies are installed in the backend image. The standalone diagnostics Dockerfile is not used.
+* Groq variables are not passed to the AI container unless you configure them. See `DEPLOYMENT.md`.
 
 ## Environment Variables
 
-| Variable                     | Purpose                                                    |
-|--------------------------------|--------------------------------------------------------------|
-| `DATABASE_URL`                 | SQLAlchemy connection string for PostgreSQL                  |
-| `JWT_SECRET_KEY`                | Signing key for issued JWTs — must never be committed         |
-| `DIAGNOSTICS_ENGINE_DIR`         | Path to the diagnostics-engine project, for subprocess invocation |
-| `DIAGNOSTICS_ENGINE_PYTHON`      | Python interpreter (or venv) used to run the diagnostics engine  |
+| Variable | Purpose |
+| --- | --- |
+| `DATABASE_URL` | PostgreSQL connection |
+| `JWT_SECRET_KEY` | JWT signing key |
+| `JWT_ALGORITHM` | JWT algorithm, default `HS256` |
+| `JWT_EXPIRE_MINUTES` | Token lifetime |
+| `DIAGNOSTICS_ENGINE_DIR` | Diagnostics source path |
+| `DIAGNOSTICS_ENGINE_PYTHON` | Diagnostics interpreter |
+| `DIAGNOSTICS_ENGINE_TIMEOUT_S` | Subprocess timeout |
+| `CORS_ORIGINS` | Allowed frontend origins, comma-separated |
 
-See `.env.example` at the repo root for a full template.
+`.env` uses `NAME=value` lines; see `.env.example` at the repository root. Never commit `.env`.
 
-## Known Simplifications (prototype-stage, documented deliberately)
+## Known Limitations
 
-* **`job_id` / `evidence_id` are UUIDs, not `Long`s**, deviating from the class diagram — see `src/models/diagnosis_job.py` for why.
-* **Schema bootstrap via `Base.metadata.create_all()`**, not Alembic migrations — fine for a prototype, but would need real migrations before any production use. Because `create_all()` only creates missing tables and never alters existing ones, changing a model on a database that already has that table (e.g. adding new CHECK constraints) requires a manual `DROP TABLE`/recreate on that database first.
-* **No auth on the WebSocket endpoint** — a production version should validate a JWT passed as a query param before accepting the connection.
-* **Swagger's "Authorize" button won't authenticate out of the box** — see the note under [API](#api) above.
+* Public registration allows choosing the `ADMIN` role (see the warning above).
+* Logout does not immediately close open WebSockets.
+* Only the probe stage is broadcast; completion relies on polling.
+* `job_id` and `evidence_id` are UUIDs rather than the class diagram's `Long` (see `src/models/diagnosis_job.py`).
+* There are no Alembic migrations. `create_all()` creates missing tables only, so new columns or constraints on existing tables need manual SQL or a reset. **`docker compose down -v` deletes all data.**
 
 ## Implementation Status
 
 * [x] JWT authentication and authorization
 * [x] Target management
-* [x] DiagnosisJob lifecycle and state machine
+* [x] Job lifecycle
 * [x] Diagnostics Engine subprocess invocation
-* [x] PostgreSQL persistence (all 8 tables)
-* [x] REST API (`auth`, `targets`, `diagnosis_jobs`, `approvals`)
-* [x] WebSocket real-time job-status updates
-* [x] Human-in-the-loop approval gate
-* [ ] Alembic migrations (currently `create_all()`)
-* [ ] WebSocket authentication
-
-## Responsibility Boundaries
-
-The Backend Orchestration layer does **not** run probes, does **not** reason over evidence, and does **not** decide root causes or confidence — those belong to the **Diagnostics Engine** and **AI Reasoning Layer** respectively. It also does not implement the dashboard UI, which is owned by the **Frontend**.
+* [x] PostgreSQL persistence (shared with AI Reasoning)
+* [x] REST API
+* [x] WebSocket JWT and job authorization
+* [x] Approval decision records
+* [ ] Restrict role selection at registration
+* [ ] Production token revocation and connection lifecycle hardening
+* [ ] Alembic migrations
+* [x] Backend tests

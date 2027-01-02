@@ -1,29 +1,163 @@
-=======
-# 1. Start Redis
-cd agentic-noc
+# InfraPilot command cheatsheet (Windows PowerShell)
+# Each section starts from the repository root. Change the path if yours differs.
+# Do not put real passwords or API keys in this file.
+
+
+# ---------------------------------------------------------------
+# 1. Repository setup
+# ---------------------------------------------------------------
+cd D:\project\agentic-noc
+
+
+# ---------------------------------------------------------------
+# 2. Environment setup (first time only, keeps existing files)
+# ---------------------------------------------------------------
+cd D:\project\agentic-noc
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+if (-not (Test-Path frontend\.env)) { Copy-Item frontend\.env.example frontend\.env }
+
+# Edit .env before starting. Check copied values for "localhost".
+# DATABASE_URL for Compose uses host "postgres":
+#   postgresql+psycopg2://postgres:your-password@postgres:5432/infrapilot
+# DATABASE_URL for host-run services uses host "localhost":
+#   postgresql+psycopg2://postgres:your-password@localhost:5432/infrapilot
+
+
+# ---------------------------------------------------------------
+# 3. Docker Compose startup
+#    Starts Redis, PostgreSQL, backend and AI reasoning.
+#    Does NOT start the React frontend.
+# ---------------------------------------------------------------
+cd D:\project\agentic-noc
+docker compose config --quiet
+docker compose build
+docker compose up -d
+docker compose ps
+
+
+# ---------------------------------------------------------------
+# 4. Frontend startup (separate terminal)
+#    Dashboard: http://localhost:3000   API: http://localhost:8000
+# ---------------------------------------------------------------
+cd D:\project\agentic-noc\frontend
+npm ci
+npm run dev
+
+
+# ---------------------------------------------------------------
+# 5. Health and log checks
+# ---------------------------------------------------------------
+cd D:\project\agentic-noc
+curl.exe http://localhost:8000/health
+docker compose exec redis redis-cli ping
+docker compose exec postgres pg_isready -U postgres -d infrapilot
+
+# Follow logs (Ctrl+C to exit; run one per terminal)
+docker compose logs -f backend-orchestration
+docker compose logs -f ai-reasoning
+
+
+# ---------------------------------------------------------------
+# 6. End-to-end diagnosis (in the browser)
+# ---------------------------------------------------------------
+# 1. Open http://localhost:3000
+# 2. Register a local account, then sign in
+# 3. Start a new diagnosis for example.com
+# 4. Wait for the job to reach COMPLETED
+
+
+# ---------------------------------------------------------------
+# 7. Standalone diagnostics test (needs Redis running)
+# ---------------------------------------------------------------
+cd D:\project\agentic-noc
 docker compose up -d redis
 
-# 2. Terminal A — Start the verification consumer
-cd ai-reasoning
-
+cd D:\project\agentic-noc\diagnostics-engine
 python -m venv venv
-.\venv\Scripts\Activate.ps1
+.\venv\Scripts\python.exe -m pip install -r requirements.txt
+.\venv\Scripts\python.exe -m src.main --target example.com --publish
 
-pip install -r requirements.txt
-python consumer_demo.py
 
-# 3. Terminal B — Run a diagnosis and publish evidence
-cd diagnostics-engine
+# ---------------------------------------------------------------
+# 8. Redis evidence demo (verification only)
+#    Prints evidence. No LangGraph, confidence, hypotheses
+#    or saved diagnosis.
+# ---------------------------------------------------------------
+# Terminal A
+cd D:\project\agentic-noc
+docker compose up -d redis
+docker compose stop ai-reasoning     # so it does not compete for messages
 
+cd D:\project\agentic-noc\ai-reasoning
 python -m venv venv
-.\venv\Scripts\Activate.ps1
+.\venv\Scripts\python.exe -m pip install -r requirements.txt
+.\venv\Scripts\python.exe consumer_demo.py
 
-pip install -r requirements.txt
-python -m src.main --target example.com --publish
+# Terminal B: run the commands in section 7
 
--------------------------------------------------------------
+# When finished, restart the real consumer if you were using the full stack
+cd D:\project\agentic-noc
+docker compose up -d ai-reasoning
 
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 
-# To terminate the redis
+# ---------------------------------------------------------------
+# 9. Run the real AI consumer on the host (instead of the container)
+# ---------------------------------------------------------------
+cd D:\project\agentic-noc
+docker compose up -d redis postgres
+docker compose stop ai-reasoning     # run only one of the two consumers
+
+cd D:\project\agentic-noc\ai-reasoning
+python -m venv venv
+.\venv\Scripts\python.exe -m pip install -r requirements.txt
+
+$env:REDIS_HOST = "localhost"
+$env:DATABASE_URL = "postgresql+psycopg2://postgres:your-password@localhost:5432/infrapilot"   # replace your-password in the terminal only
+.\venv\Scripts\python.exe -m src.main
+
+
+# ---------------------------------------------------------------
+# 10. Tests (run sections 7 and 9 setup first to create each venv)
+# ---------------------------------------------------------------
+cd D:\project\agentic-noc\diagnostics-engine
+.\venv\Scripts\python.exe -m pytest tests -v
+
+cd D:\project\agentic-noc\ai-reasoning
+.\venv\Scripts\python.exe -m pytest tests -v
+
+cd D:\project\agentic-noc\backend-orchestration
+.\venv\Scripts\python.exe -m pytest tests -v
+
+
+# ---------------------------------------------------------------
+# 11. Stop and reset
+# ---------------------------------------------------------------
+cd D:\project\agentic-noc
+
+# Stop containers, keep data
+docker compose stop
+
+# Remove containers and network, keep named volumes
 docker compose down
+
+# WARNING: the next command permanently deletes users, targets, jobs,
+# evidence, hypotheses, recommendations, approval decisions and Redis
+# stream data. It is commented out so a pasted block cannot run it.
+# docker compose down -v
+
+
+# ---------------------------------------------------------------
+# 12. Optional: only if you want to activate a venv and it is blocked
+#     (not needed for the commands above)
+# ---------------------------------------------------------------
+# Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+
+
+# ---------------------------------------------------------------
+# 13. Optional: Groq enhancement
+# ---------------------------------------------------------------
+# The current docker-compose.yml does not pass GROQ_API_KEY to ai-reasoning.
+# Without it, the deterministic diagnosis still runs.
+# To enable it, add docker-compose.override.yml as shown in DEPLOYMENT.md
+# (section 11), set GROQ_API_KEY in .env, then run:
+# docker compose up -d ai-reasoning
