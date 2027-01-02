@@ -463,6 +463,7 @@ InfraPilot/
 │   │   ├── websocket/
 │   │   ├── __init__.py
 │   │   └── main.py
+│   ├── tests/
 │   ├── Dockerfile
 │   ├── requirements.txt
 │   └── README.md
@@ -632,6 +633,9 @@ pytest tests/ -v
 
 cd ../ai-reasoning
 pytest tests/ -v
+
+cd backend-orchestration
+pytest tests -v
 ```
 
 ---
